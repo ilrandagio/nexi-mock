@@ -26,14 +26,42 @@ const fs = require('fs');
 const path = require('path');
 const { encryptJwe, decryptJwe } = require('./jwe');
 
+const crypto = require('crypto');
 const PORT = Number(process.env.PORT || 8080);
-const NEXI_PRIVATE_KEY = fs.readFileSync(process.env.NEXI_PRIVATE_KEY_FILE || path.join(__dirname, 'keys/nexi.key.pem'), 'utf8');
-const CLIENT_PUBLIC_KEY = fs.readFileSync(process.env.CLIENT_PUBLIC_KEY_FILE || path.join(__dirname, 'keys/client.pub.pem'), 'utf8');
 const CLIENT_KID = process.env.CLIENT_KID || 'client-test-1';
+const SERVER_KID = process.env.SERVER_KID || 'nexi-test-1';
 const ENCRYPT_RESPONSE = String(process.env.ENCRYPT_RESPONSE || 'true') === 'true';
 const REQUIRE_BEARER = process.env.REQUIRE_BEARER || '';
+const REVEAL_TOKEN = process.env.REVEAL_TOKEN || '';
 
 const nowIso = () => new Date().toISOString();
+
+// ---- risoluzione chiavi: env (PEM o file) -> file keys/ -> auto-generazione ----
+function pemFromEnv(v) { return v ? v.replace(/\\n/g, '\n') : undefined; }
+function tryFile(p) { try { return fs.readFileSync(p, 'utf8'); } catch (_) { return undefined; } }
+
+// Materiale che il mock POSSIEDE: la privata di Nexi (decifra la richiesta) e la
+// pubblica del client (cifra la risposta). In modalità "bootstrap" genera tutte e
+// quattro le chiavi in memoria e le espone una volta via GET /__provision.
+let NEXI_PRIVATE_KEY = pemFromEnv(process.env.NEXI_PRIVATE_KEY)
+  || tryFile(process.env.NEXI_PRIVATE_KEY_FILE || path.join(__dirname, 'keys/nexi.key.pem'));
+let CLIENT_PUBLIC_KEY = pemFromEnv(process.env.CLIENT_PUBLIC_KEY)
+  || tryFile(process.env.CLIENT_PUBLIC_KEY_FILE || path.join(__dirname, 'keys/client.pub.pem'));
+
+// chiavi "dell'altra parte" (vanno nella Function): note solo in bootstrap
+let BOOT = null;
+if (!NEXI_PRIVATE_KEY || !CLIENT_PUBLIC_KEY) {
+  const nexi = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const client = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  NEXI_PRIVATE_KEY = nexi.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  CLIENT_PUBLIC_KEY = client.publicKey.export({ type: 'spki', format: 'pem' });
+  BOOT = {
+    serverPublicKey: nexi.publicKey.export({ type: 'spki', format: 'pem' }),  // -> Function
+    clientPrivateKey: client.privateKey.export({ type: 'pkcs8', format: 'pem' }), // -> Function
+    nexiPrivateKey: NEXI_PRIVATE_KEY,     // -> mock env (per rendere stabili le chiavi)
+    clientPublicKey: CLIENT_PUBLIC_KEY,   // -> mock env
+  };
+}
 
 // ---- risposte di business (dagli esempi dello swagger) ----
 function health() {
@@ -121,6 +149,28 @@ const server = http.createServer((req, res) => {
   // health: GET, in chiaro
   if (req.method === 'GET' && req.url.split('?')[0] === '/api/v1/health') {
     return sendPlain(res, 200, health());
+  }
+
+  // provisioning delle chiavi (solo bootstrap + token): mostra i PEM da copiare
+  if (req.method === 'GET' && req.url.split('?')[0] === '/__provision') {
+    const token = new URL(req.url, 'http://x').searchParams.get('token');
+    if (!REVEAL_TOKEN) return sendPlain(res, 403, { error: 'Set REVEAL_TOKEN env to enable /__provision' });
+    if (token !== REVEAL_TOKEN) return sendPlain(res, 401, { error: 'bad token' });
+    if (!BOOT) return sendPlain(res, 409, { error: 'Keys came from env/files; nothing to provision. Reveal works only in auto-generated bootstrap mode.' });
+    return sendPlain(res, 200, {
+      note: 'Copia una volta. Poi imposta mock_env come variabili del mock (chiavi stabili) e function_config nella Genesys Function.',
+      function_config: {
+        serverPublicKey: BOOT.serverPublicKey,
+        clientPrivateKey: BOOT.clientPrivateKey,
+        serverKid: SERVER_KID, clientKid: CLIENT_KID,
+        alg: 'RSA-OAEP-256', enc: 'A256GCM', decryptResponse: 'true', mediaType: 'application/jose',
+      },
+      mock_env: {
+        NEXI_PRIVATE_KEY: BOOT.nexiPrivateKey,
+        CLIENT_PUBLIC_KEY: BOOT.clientPublicKey,
+        CLIENT_KID, SERVER_KID,
+      },
+    });
   }
 
   const handler = ROUTES[key];
