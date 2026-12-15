@@ -1,0 +1,13 @@
+{
+  "name": "nexi-mock",
+  "version": "1.0.0",
+  "description": "Mock service di Nexi (JWE) per testare le Genesys Cloud Function CTI PBZ Card",
+  "main": "mock-server.js",
+  "scripts": {
+    "keys": "node genkeys.js",
+    "start": "node mock-server.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {},
+  "private": true
+}
